@@ -1013,12 +1013,18 @@ pub(super) fn dropped_history_rows_text(term: &Term<ZedListener>, count: usize) 
     // Trim each row's padding but keep blank rows, so the capture retains the
     // output's line structure.
     let text = text.strip_suffix('\n').unwrap_or(&text);
-    let text = text
-        .split('\n')
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n");
-    (text, last_row_wrapped)
+    let mut segments: Vec<&str> = text.split('\n').collect();
+    // A wrapped last row continues in the next batch, so its trailing cells are
+    // real content, not grid padding; trimming them would glue words together.
+    let trim_count = if last_row_wrapped {
+        segments.len().saturating_sub(1)
+    } else {
+        segments.len()
+    };
+    for segment in &mut segments[..trim_count] {
+        *segment = segment.trim_end();
+    }
+    (segments.join("\n"), last_row_wrapped)
 }
 
 pub(super) fn shrink_history(term: &mut Term<ZedListener>, target: usize, max_scroll_limit: usize) {

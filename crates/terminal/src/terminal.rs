@@ -1811,8 +1811,8 @@ impl Terminal {
                 self.write_to_pty(format(color).into_bytes());
             }
             TerminalBackendEvent::ChildExit(exit_status) => {
-                self.register_task_finished(Some(exit_status), cx);
-                // The last output burst can land without a following Wakeup.
+                // The last output burst can land without a following Wakeup, and
+                // completion is signalled below, so capture it first.
                 if let Some(capture) = self.captured_head.as_mut() {
                     let mut term = self.term.lock_unfair();
                     Self::trim_task_scrollback(
@@ -1821,6 +1821,7 @@ impl Terminal {
                         self.configured_scrollback_lines,
                     );
                 }
+                self.register_task_finished(Some(exit_status), cx);
             }
         }
     }
