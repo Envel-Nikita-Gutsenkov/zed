@@ -902,6 +902,9 @@ struct OutputHeadCapture {
     /// Cleared when a dropped row could not be captured, leaving a gap after
     /// `text`.
     prefix_is_exact: bool,
+    /// Set when the last captured row was a soft-wrapped continuation, so the
+    /// next row joins it without a newline.
+    last_row_wrapped: bool,
 }
 
 impl OutputHeadCapture {
@@ -910,6 +913,7 @@ impl OutputHeadCapture {
             text: String::new(),
             lines: 0,
             prefix_is_exact: true,
+            last_row_wrapped: false,
         }
     }
 
@@ -919,7 +923,7 @@ impl OutputHeadCapture {
             || self.text.len() >= TASK_OUTPUT_CAPTURE_BYTE_LIMIT
     }
 
-    fn append_dropped_rows(&mut self, rows: &str) {
+    fn append_dropped_rows(&mut self, rows: &str, last_row_wrapped: bool) {
         if !self.prefix_is_exact {
             return;
         }
@@ -928,8 +932,9 @@ impl OutputHeadCapture {
             return;
         }
 
+        let mut continuing = self.last_row_wrapped;
         for row in rows.split('\n') {
-            let separator = usize::from(self.lines > 0);
+            let separator = usize::from(!continuing && self.lines > 0);
             let row_fits = self.lines < TASK_OUTPUT_CAPTURE_LINE_LIMIT
                 && self.text.len() + separator + row.len() <= TASK_OUTPUT_CAPTURE_BYTE_LIMIT;
             if !row_fits {
@@ -940,8 +945,12 @@ impl OutputHeadCapture {
                 self.text.push('\n');
             }
             self.text.push_str(row);
-            self.lines += 1;
+            if !continuing {
+                self.lines += 1;
+            }
+            continuing = false;
         }
+        self.last_row_wrapped = last_row_wrapped;
     }
 }
 
@@ -1803,6 +1812,15 @@ impl Terminal {
             }
             TerminalBackendEvent::ChildExit(exit_status) => {
                 self.register_task_finished(Some(exit_status), cx);
+                // The last output burst can land without a following Wakeup.
+                if let Some(capture) = self.captured_head.as_mut() {
+                    let mut term = self.term.lock_unfair();
+                    Self::trim_task_scrollback(
+                        capture,
+                        &mut term,
+                        self.configured_scrollback_lines,
+                    );
+                }
             }
         }
     }
@@ -1826,8 +1844,17 @@ impl Terminal {
             return;
         }
 
+        // A saturated grid means Alacritty already dropped the oldest rows
+        // without us seeing them, so the captured prefix has a hole.
+        if history >= configured_lines {
+            capture.prefix_is_exact = false;
+        }
+
         let dropped = history - target;
-        capture.append_dropped_rows(&dropped_history_rows_text(term, dropped));
+        if capture.prefix_is_exact {
+            let (rows, last_wrapped) = dropped_history_rows_text(term, dropped);
+            capture.append_dropped_rows(&rows, last_wrapped);
+        }
 
         shrink_history(term, target, configured_lines);
     }
@@ -1849,7 +1876,9 @@ impl Terminal {
             lines += 1;
         }
         if !tail.is_empty() {
-            if lines > 0 {
+            // A wrapped last captured row continues into the tail's first row.
+            let continues = capture.prefix_is_exact && capture.last_row_wrapped;
+            if lines > 0 && !continues {
                 text.push('\n');
             }
             text.push_str(&tail);
@@ -5477,8 +5506,8 @@ mod tests {
     #[test]
     fn test_task_output_capture_keeps_dropped_rows_in_order() {
         let mut capture = OutputHeadCapture::new();
-        capture.append_dropped_rows("line 0\nline 1");
-        capture.append_dropped_rows("line 2");
+        capture.append_dropped_rows("line 0\nline 1", false);
+        capture.append_dropped_rows("line 2", false);
         assert!(capture.prefix_is_exact);
         assert_eq!(capture.text, "line 0\nline 1\nline 2");
         assert_eq!(capture.lines, 3);
@@ -5488,7 +5517,7 @@ mod tests {
     fn test_task_output_capture_stops_at_limit() {
         let mut capture = OutputHeadCapture::new();
         let large = "x".repeat(TASK_OUTPUT_CAPTURE_BYTE_LIMIT + 128);
-        capture.append_dropped_rows(&large);
+        capture.append_dropped_rows(&large, false);
         assert!(!capture.prefix_is_exact);
         assert!(capture.text.len() <= TASK_OUTPUT_CAPTURE_BYTE_LIMIT);
     }
@@ -5496,19 +5525,84 @@ mod tests {
     #[test]
     fn test_task_output_capture_marks_truncated_after_reaching_limit() {
         let mut capture = OutputHeadCapture::new();
-        capture.append_dropped_rows(&"x".repeat(TASK_OUTPUT_CAPTURE_BYTE_LIMIT));
+        capture.append_dropped_rows(&"x".repeat(TASK_OUTPUT_CAPTURE_BYTE_LIMIT), false);
         assert!(capture.prefix_is_exact);
 
-        capture.append_dropped_rows("y");
+        capture.append_dropped_rows("y", false);
         assert!(!capture.prefix_is_exact);
     }
 
     #[test]
     fn test_task_output_capture_keeps_leading_blank_rows() {
         let mut capture = OutputHeadCapture::new();
-        capture.append_dropped_rows("\n\nfoo");
+        capture.append_dropped_rows("\n\nfoo", false);
         assert_eq!(capture.text, "\n\nfoo");
         assert_eq!(capture.lines, 3);
+    }
+
+    #[test]
+    fn test_task_output_capture_joins_wrapped_rows_across_batches() {
+        let mut capture = OutputHeadCapture::new();
+        capture.append_dropped_rows("prefix", true);
+        capture.append_dropped_rows("continuation", false);
+        assert_eq!(capture.text, "prefixcontinuation");
+        assert_eq!(capture.lines, 1);
+    }
+
+    /// Captured head must not depend on the window width (the original bug).
+    #[gpui::test]
+    async fn test_captured_head_is_independent_of_width(cx: &mut TestAppContext) {
+        fn head_at_width(cx: &mut TestAppContext, width: f32, output: &str) -> (String, bool) {
+            let bounds = TerminalBounds::new(
+                px(20.),
+                px(10.),
+                bounds(point(px(0.), px(0.)), size(px(width), px(160.))),
+            );
+            let terminal = cx.new(|cx| {
+                let mut terminal = TerminalBuilder::new_display_only_with_bounds(
+                    SettingsCursorShape::default(),
+                    AlternateScroll::On,
+                    Some(MAX_SCROLL_HISTORY_LINES),
+                    0,
+                    cx.background_executor(),
+                    PathStyle::local(),
+                    bounds,
+                )
+                .subscribe(cx);
+                // Display-only builder leaves capture off; enable it to model a task.
+                terminal.captured_head = Some(OutputHeadCapture::new());
+                terminal
+            });
+            terminal.update(cx, |terminal, cx| {
+                // Task terminals keep the grid at the configured limit so evicted
+                // rows can be captured; reproduce that here.
+                let configured = terminal.configured_scrollback_lines;
+                terminal.term_config.scrolling_history = configured;
+                terminal
+                    .term
+                    .lock_unfair()
+                    .set_options(terminal.term_config.clone());
+                terminal.write_output(output.as_bytes(), cx);
+                if let Some(capture) = terminal.captured_head.as_mut() {
+                    let mut term = terminal.term.lock_unfair();
+                    Terminal::trim_task_scrollback(capture, &mut term, configured);
+                }
+            });
+            terminal.read_with(cx, |terminal, _| {
+                let capture = terminal.captured_head.as_ref().expect("capture enabled");
+                (capture.text.clone(), capture.prefix_is_exact)
+            })
+        }
+
+        let output: String = (0..60_000)
+            .map(|line| format!("line {line:06}\r\n"))
+            .collect();
+        let (narrow_head, narrow_exact) = head_at_width(cx, 1600., &output);
+        let (wide_head, wide_exact) = head_at_width(cx, 4800., &output);
+
+        assert!(!narrow_exact && !wide_exact, "capture should fill up");
+        assert!(narrow_head.starts_with("line 000000"));
+        assert_eq!(narrow_head, wide_head);
     }
 
     #[gpui::test]

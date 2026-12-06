@@ -882,7 +882,6 @@ impl Terminal {
             truncated = true;
         }
 
-        let original_content_len = original_content_len.max(content.len());
         (
             content,
             original_content_len,

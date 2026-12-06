@@ -999,20 +999,26 @@ pub(super) fn trim_trailing_spaces(text: &str) -> String {
     trimmed.trim_end().to_string()
 }
 
-pub(super) fn dropped_history_rows_text(term: &Term<ZedListener>, count: usize) -> String {
+pub(super) fn dropped_history_rows_text(term: &Term<ZedListener>, count: usize) -> (String, bool) {
     if count == 0 {
-        return String::new();
+        return (String::new(), false);
     }
     let start = AlacPoint::new(term.topmost_line(), Column(0));
-    let end = AlacPoint::new(Line(start.line.0 + count as i32 - 1), term.last_column());
+    let last_line = Line(start.line.0 + count as i32 - 1);
+    let end = AlacPoint::new(last_line, term.last_column());
+    let last_row_wrapped = term.grid()[last_line][term.last_column()]
+        .flags
+        .contains(Flags::WRAPLINE);
     let text = term.bounds_to_string(start, end);
     // Trim each row's padding but keep blank rows, so the capture retains the
     // output's line structure.
     let text = text.strip_suffix('\n').unwrap_or(&text);
-    text.split('\n')
+    let text = text
+        .split('\n')
         .map(str::trim_end)
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    (text, last_row_wrapped)
 }
 
 pub(super) fn shrink_history(term: &mut Term<ZedListener>, target: usize, max_scroll_limit: usize) {
