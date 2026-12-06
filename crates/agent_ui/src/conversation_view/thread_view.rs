@@ -9636,8 +9636,9 @@ impl ThreadView {
                 tool_call.status(),
                 ToolCallStatus::InProgress | ToolCallStatus::Pending | ToolCallStatus::Paused
             );
-        let truncated_output =
-            output.is_some_and(|output| output.original_content_len > output.content.len());
+        let truncated_output = output.is_some_and(|output| {
+            output.truncated || output.original_content_len > output.content.len()
+        });
         let output_line_count = output.map(|output| output.content_line_count).unwrap_or(0);
 
         let command_failed = command_finished
@@ -9681,7 +9682,11 @@ impl ThreadView {
 
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
-                if output_line_count + 10 > terminal::MAX_SCROLL_HISTORY_LINES {
+                if output.head_evicted {
+                    // The head capture elided the middle; the exact size is unknown.
+                    "Output exceeded the retained scrollback, the model received its beginning."
+                        .to_string()
+                } else if output_line_count + 10 > terminal::MAX_SCROLL_HISTORY_LINES {
                     format!(
                         "Output exceeded terminal max lines and was \
                          truncated, the model received the first {}.",

@@ -248,6 +248,10 @@ pub(super) fn history_size(term: &AlacrittyTerm) -> usize {
     term.history_size()
 }
 
+pub(super) fn columns(term: &AlacrittyTerm) -> usize {
+    term.grid().columns()
+}
+
 pub(super) fn cursor_line(term: &AlacrittyTerm) -> i32 {
     term.grid().cursor.point.line.0
 }
@@ -983,6 +987,39 @@ pub(super) fn content_text(term: &Term<ZedListener>) -> String {
     let start = AlacPoint::new(term.topmost_line(), Column(0));
     let end = AlacPoint::new(term.bottommost_line(), term.last_column());
     term.bounds_to_string(start, end)
+}
+
+/// Strips the padding `bounds_to_string` adds up to the last column.
+pub(super) fn trim_trailing_spaces(text: &str) -> String {
+    let trimmed = text
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
+    trimmed.trim_end().to_string()
+}
+
+pub(super) fn dropped_history_rows_text(term: &Term<ZedListener>, count: usize) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    let start = AlacPoint::new(term.topmost_line(), Column(0));
+    let end = AlacPoint::new(Line(start.line.0 + count as i32 - 1), term.last_column());
+    let text = term.bounds_to_string(start, end);
+    // Trim each row's padding but keep blank rows, so the capture retains the
+    // output's line structure.
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    text.split('\n')
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn shrink_history(term: &mut Term<ZedListener>, target: usize, max_scroll_limit: usize) {
+    term.grid_mut().update_history(target);
+    // `update_history` also lowers the growth limit; restore it so later rows
+    // reach the caller for capture instead of being dropped by the emulator.
+    term.grid_mut().update_history(max_scroll_limit);
 }
 
 pub(super) fn total_lines(term: &Term<ZedListener>) -> usize {
