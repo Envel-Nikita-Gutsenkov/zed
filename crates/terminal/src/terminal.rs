@@ -39,6 +39,7 @@ use std::{
     cell::OnceCell,
     cmp::{self, min},
     fmt::{self, Display, Formatter},
+    mem::size_of,
     ops::{BitOr, BitOrAssign, Deref, Range as StdRange},
     path::{Path, PathBuf},
     process::ExitStatus,
@@ -884,6 +885,15 @@ impl Display for TerminalError {
 // https://github.com/alacritty/alacritty/blob/cb3a79dbf6472740daca8440d5166c1d4af5029e/extra/man/alacritty.5.scd?plain=1#L207-L213
 const DEFAULT_SCROLL_HISTORY_LINES: usize = 10_000;
 pub const MAX_SCROLL_HISTORY_LINES: usize = 100_000;
+
+/// Alacritty sizes every retained scrollback row by the terminal's column count,
+/// so a line-count allowance maps to a memory footprint that grows with window
+/// width.
+///
+/// Task and display-only terminals start with a 100k-line allowance and can live
+/// for the whole session, so unbounded retention there is what makes long
+/// sessions add up to gigabytes. User terminals keep their configured line count.
+const BULK_TERMINAL_SCROLLBACK_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 static NEXT_INIT_COMMAND_STARTUP_MARKER_ID: AtomicU64 = AtomicU64::new(1);
 
 const INIT_COMMAND_STARTUP_MARKER_PREFIX: &str = "__zed_init_command_ready_";
@@ -1019,7 +1029,7 @@ impl TerminalBuilder {
             0,
         );
 
-        let terminal = Terminal {
+        let mut terminal = Terminal {
             task: None,
             terminal_type: TerminalType::DisplayOnly,
             subprocess: None,
@@ -1079,6 +1089,8 @@ impl TerminalBuilder {
             #[cfg(any(test, feature = "test-support"))]
             pty_write_log: Default::default(),
         };
+        let bounds = terminal.last_content.terminal_bounds;
+        terminal.bound_scrollback_to_byte_budget(bounds);
 
         TerminalBuilder {
             terminal,
@@ -2166,6 +2178,23 @@ impl Terminal {
         self.last_content.scrolled_to_bottom
     }
 
+    fn bound_scrollback_to_byte_budget(&mut self, bounds: TerminalBounds) {
+        let is_bulk_terminal =
+            matches!(self.terminal_type, TerminalType::DisplayOnly) || self.task.is_some();
+        if !is_bulk_terminal {
+            return;
+        }
+
+        let columns = bounds.num_columns().max(1);
+        let row_bytes = columns.saturating_mul(size_of::<AlacrittyCell>()).max(1);
+        let max_lines = (BULK_TERMINAL_SCROLLBACK_BYTE_BUDGET / row_bytes).max(1);
+
+        if self.term_config.scrolling_history > max_lines {
+            self.term_config.scrolling_history = max_lines;
+            apply_config(&self.term, &self.term_config);
+        }
+    }
+
     ///Resize the terminal and the PTY.
     pub fn set_size(&mut self, new_bounds: TerminalBounds) {
         let new_bounds = normalize_terminal_bounds(new_bounds);
@@ -2183,6 +2212,8 @@ impl Terminal {
         if !requires_resize {
             return;
         }
+
+        self.bound_scrollback_to_byte_budget(new_bounds);
 
         match self.events.back_mut() {
             Some(InternalEvent::Resize(pending_bounds)) => *pending_bounds = new_bounds,
@@ -5080,6 +5111,46 @@ mod tests {
             assert_eq!(terminal.selection_text(), Some("ten"));
             terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
             assert_eq!(terminal.selection_text(), Some("six"));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_display_terminal_scrollback_is_bounded_by_bytes(cx: &mut TestAppContext) {
+        let bounds = TerminalBounds::new(
+            px(20.),
+            px(10.),
+            bounds(point(px(0.), px(0.)), size(px(1200.), px(160.))),
+        );
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                Some(MAX_SCROLL_HISTORY_LINES),
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                bounds,
+            )
+            .subscribe(cx)
+        });
+
+        let max_lines = terminal.read_with(cx, |terminal, _| {
+            let row_bytes = bounds.num_columns() * size_of::<AlacrittyCell>();
+            assert_eq!(
+                terminal.term_config.scrolling_history,
+                BULK_TERMINAL_SCROLLBACK_BYTE_BUDGET / row_bytes
+            );
+            terminal.term_config.scrolling_history
+        });
+        assert!(max_lines < MAX_SCROLL_HISTORY_LINES);
+
+        let output = "line\r\n".repeat(max_lines + 50);
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(output.as_bytes(), cx)
+        });
+
+        terminal.read_with(cx, |terminal, _| {
+            assert!(history_size(&terminal.term.lock_unfair()) <= max_lines);
         });
     }
 
