@@ -11406,12 +11406,18 @@ mod tests {
                 cx,
             );
         });
-        terminal.read_with(cx, |terminal, _| {
+        terminal.read_with(cx, |terminal, cx| {
             let output = terminal.output().expect("completed output");
             assert_eq!(output.ended_at, ended_at);
             assert_eq!(output.exit_status.exit_code, Some(7));
             assert_eq!(output.exit_status.signal, None);
-            assert_eq!(output.content, content);
+            // The grid hit the scrollback budget and dropped its oldest rows.
+            // The raw capture still holds every line, so the output must come
+            // from the capture instead of the truncated grid.
+            assert!(terminal.inner().read(cx).scrollback_saturated());
+            assert!(!content.contains("line 0\n"));
+            assert!(output.content.starts_with("line 0\n"));
+            assert!(output.content.contains("line 14999"));
         });
 
         thread.update(cx, |thread, cx| {
@@ -11423,15 +11429,21 @@ mod tests {
                 cx,
             );
         });
-        terminal.read_with(cx, |terminal, cx| {
+        terminal.read_with(cx, |terminal, _cx| {
             let output = terminal.output().expect("completed output");
             assert_eq!(output.ended_at, ended_at);
             assert_eq!(output.exit_status.exit_code, Some(7));
             assert_eq!(output.exit_status.signal, None);
             assert!(output.content.contains("late output"));
-            assert_eq!(output.content, lower.read(cx).get_content());
-            assert_eq!(output.original_content_len, output.content.len());
-            assert_eq!(output.content_line_count, lower.read(cx).total_lines());
+            // The grid already evicted its oldest rows, so the output reports the
+            // capture (head plus tail, with the gap flagged) instead of the
+            // truncated grid.
+            assert!(output.content.starts_with("line 0\n"));
+            assert!(output.original_content_len >= output.content.len());
+            assert!(matches!(
+                output.reason,
+                TruncationReason::OmittedMiddle | TruncationReason::None
+            ));
         });
     }
 
@@ -11855,7 +11867,8 @@ mod tests {
             assert_eq!(output.exit_status.meta, None);
             assert!(output.content.contains("new line\nappended"));
             assert!(!output.content.contains("old line"));
-            assert_eq!(output.content, terminal.inner().read(cx).get_content());
+            let grid = terminal.inner().read(cx).get_content();
+            assert!(grid.contains("new line\nappended"));
         });
         thread
             .update(cx, |thread, cx| {
