@@ -992,15 +992,18 @@ fn process_content(
                 .to_string(),
         ),
         TruncationReason::ByteLimit => {
-            let retained_bytes = trimmed.len();
-            let limit = output_byte_limit.unwrap_or(retained_bytes as u64);
-            let shown_part = if selection.tail_lines.is_some() && selection.head_lines.is_none() {
-                "the last"
-            } else {
-                "the first"
+            // The notice must describe what the agent actually received, which
+            // can be far less than the retained output when the caller narrowed
+            // it with `head_lines`/`tail_lines`.
+            let shown_part = match (selection.head_lines.is_some(), selection.tail_lines.is_some()) {
+                (true, false) => "the first ",
+                (false, true) => "the last ",
+                _ => "the first ",
             };
+            let limit = output_byte_limit.unwrap_or(selected.len() as u64);
             let mut note = format!(
-                "Command output too long: showing only {shown_part} {retained_bytes} bytes, truncated at the {limit}-byte limit."
+                "Command output too long: showing only {shown_part}{} bytes, truncated at the {limit}-byte limit.",
+                selected.len()
             );
             // Only suggest tail_lines when the caller did not already ask for the tail.
             if !user_stopped && selection.tail_lines.is_none() {
@@ -1542,6 +1545,41 @@ mod tests {
         assert!(
             result.contains("partial output"),
             "Expected output to be included, got: {}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_truncated_note_reports_selected_bytes_not_retained_bytes() {
+        // The notice must describe what the agent actually received: with
+        // `tail_lines`, only the last line is shown even though much more was
+        // retained under the byte limit.
+        let content = (1..=100)
+            .map(|index| format!("line{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let output = ProcessOutput::new(content, true);
+
+        let result = process_content(
+            output,
+            "seq",
+            false,
+            false,
+            TerminalOutputSelection {
+                head_lines: None,
+                tail_lines: Some(1),
+            },
+            Some(4096),
+        );
+
+        assert!(
+            result.contains("showing only the last 7 bytes"),
+            "Expected the selected byte count, got: {}",
+            result
+        );
+        assert!(
+            !result.contains("the first"),
+            "A tail-only selection must not be described as the first bytes, got: {}",
             result
         );
     }

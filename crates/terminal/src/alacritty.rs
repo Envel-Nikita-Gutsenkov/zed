@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::os::fd::AsRawFd;
 use std::{
     borrow::Cow, io, ops::RangeInclusive, path::PathBuf, sync::Arc, sync::atomic::AtomicUsize,
+    time::Instant,
 };
 
 mod hyperlinks;
@@ -32,6 +33,7 @@ use alacritty_terminal::{
 };
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc::UnboundedSender;
+use parking_lot::Mutex;
 use util::paths::PathStyle;
 use vte::ansi::{Handler, LineClearMode, Processor, Rgb, StdSyncHandler};
 #[cfg(target_os = "windows")]
@@ -136,6 +138,25 @@ impl PtySender {
     }
 }
 
+/// Rows the content alone must have produced: one per newline plus the wrapped
+/// remainder of each line. Control sequences only make this an over-estimate
+/// (they can move or erase without scrolling), which is why callers treat it as
+/// a size signal rather than an exact count.
+pub(super) fn rows_lower_bound(bytes: &[u8], columns: usize) -> usize {
+    let columns = columns.max(1);
+    let mut rows = 0;
+    let mut line_chars = 0usize;
+    for &byte in bytes {
+        if byte == b'\n' {
+            rows += 1 + line_chars.saturating_sub(1) / columns;
+            line_chars = 0;
+        } else if byte & 0xC0 != 0x80 {
+            line_chars += 1;
+        }
+    }
+    rows
+}
+
 /// Reads the pty for terminals whose raw output must be captured: alacritty's
 /// event loop does not expose the bytes it reads, so this loop owns the read
 /// side, forwarding bytes for capture and feeding the same emulator.
@@ -163,12 +184,11 @@ mod pump {
     use util::ResultExt as _;
 
     use super::{
-        AlacrittyPty, AlacrittyTermLock, OutputParser, PtyEvent, TerminalBackendEvent,
-        TerminalBounds, window_size_from_terminal_bounds,
+        AlacrittyPty, AlacrittyTermLock, CaptureStream, OutputParser, PtyEvent, SharedCapture,
+        TerminalBackendEvent, TerminalBounds, window_size_from_terminal_bounds,
     };
 
     const READ_BUFFER_BYTES: usize = 64 * 1024;
-    const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
     pub(super) enum Message {
         Input(Vec<u8>),
@@ -199,7 +219,9 @@ mod pump {
         term: Arc<AlacrittyTermLock>,
         events_tx: UnboundedSender<PtyEvent>,
         pty: AlacrittyPty,
+        capture: SharedCapture,
         fed_newlines_counter: Arc<AtomicUsize>,
+        fed_rows_counter: Arc<AtomicUsize>,
     ) -> Result<PumpSender> {
         let (wake_rx, wake) = UnixStream::pair().context("failed to create pty wake socket")?;
         wake_rx
@@ -222,7 +244,9 @@ mod pump {
                         reader,
                         messages,
                         wake_rx,
+                        capture,
                         fed_newlines_counter,
+                        fed_rows_counter,
                     )
                 }
             })
@@ -238,7 +262,9 @@ mod pump {
         reader: File,
         messages: Arc<Mutex<VecDeque<Message>>>,
         wake: UnixStream,
+        capture: SharedCapture,
         fed_newlines_counter: Arc<AtomicUsize>,
+        fed_rows_counter: Arc<AtomicUsize>,
     ) {
         let mut parser = OutputParser::new();
         let mut buffer = [0u8; READ_BUFFER_BYTES];
@@ -260,9 +286,22 @@ mod pump {
                     revents: 0,
                 },
             ];
-            if let Err(error) = poll(&mut fds) {
+            if let Err(error) = poll(&mut fds, poll_timeout_ms(&parser)) {
                 log::error!("pty read loop failed to wait for events: {error}");
                 break;
+            }
+
+            if fds[0].revents == 0
+                && fds[1].revents == 0
+                && parser
+                    .sync_deadline()
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                // A synchronized update timed out without a closing CSI, so its
+                // bytes would otherwise stay buffered out of the grid forever.
+                parser.stop_sync(&mut term.lock());
+                capture.stop_sync();
+                send_event(&events_tx, TerminalBackendEvent::Wakeup);
             }
 
             if fds[1].revents != 0 {
@@ -297,9 +336,11 @@ mod pump {
                     Ok(count) => forward(
                         &events_tx,
                         &term,
+                        &capture,
                         &mut parser,
                         &buffer[..count],
                         &fed_newlines_counter,
+                        &fed_rows_counter,
                     ),
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                     // On Linux a read only fails with EIO once the child hung up
@@ -324,29 +365,45 @@ mod pump {
     fn forward(
         events_tx: &UnboundedSender<PtyEvent>,
         term: &Arc<AlacrittyTermLock>,
+        capture: &SharedCapture,
         parser: &mut OutputParser,
         bytes: &[u8],
         fed_newlines_counter: &Arc<AtomicUsize>,
+        fed_rows_counter: &Arc<AtomicUsize>,
     ) {
-        send_event(events_tx, TerminalBackendEvent::RawOutput(bytes.to_vec()));
+        // Capture on the reader side so the raw output never queues up in the
+        // event channel behind a busy foreground.
+        capture.feed(CaptureStream::Stdout, bytes);
         // Keep the grid lock out of the event channel: the foreground drains it.
-        parser.advance(&mut term.lock(), bytes);
+        let columns = {
+            use alacritty_terminal::grid::Dimensions as _;
+            let mut term = term.lock();
+            parser.advance(&mut term, bytes);
+            term.columns()
+        };
         // Increment after the grid advance and before the Wakeup so the
-        // foreground, when it observes the Wakeup, always sees a count that
-        // already covers the grid state it can observe.
+        // foreground, when it observes the Wakeup, always sees counts that
+        // already cover the grid state it can observe.
         let fed_newlines = bytes.iter().filter(|&&byte| byte == b'\n').count();
         if fed_newlines > 0 {
             fed_newlines_counter.fetch_add(fed_newlines, Ordering::Relaxed);
+        }
+        let fed_rows = super::rows_lower_bound(bytes, columns);
+        if fed_rows > 0 {
+            fed_rows_counter.fetch_add(fed_rows, Ordering::Relaxed);
         }
         send_event(events_tx, TerminalBackendEvent::Wakeup);
     }
 
     fn child_exit_status(pty: &mut AlacrittyPty) -> Option<ExitStatus> {
-        let deadline = Instant::now() + CHILD_EXIT_TIMEOUT;
+        // The PTY master can report EIO while the child is still alive (it may
+        // have closed its descriptors and be sleeping), so the exit status must
+        // not depend on how soon the read side ended. Block until the child is
+        // reaped, exactly like alacritty's event loop keeps the terminal open
+        // for a parent whose background child still holds the PTY.
         loop {
             match pty.next_child_event() {
                 Some(ChildEvent::Exited(status)) => return status,
-                _ if Instant::now() >= deadline => return None,
                 // `SIGCHLD` may not have been handled yet.
                 _ => std::thread::sleep(Duration::from_millis(10)),
             }
@@ -359,9 +416,9 @@ mod pump {
             .log_err();
     }
 
-    fn poll(fds: &mut [libc::pollfd; 2]) -> io::Result<()> {
+    fn poll(fds: &mut [libc::pollfd; 2], timeout_ms: libc::c_int) -> io::Result<()> {
         // SAFETY: `fds` is a valid array of `pollfd` of the given length.
-        let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
         if result < 0 {
             let error = io::Error::last_os_error();
             if error.kind() != ErrorKind::Interrupted {
@@ -369,6 +426,16 @@ mod pump {
             }
         }
         Ok(())
+    }
+
+    fn poll_timeout_ms(parser: &OutputParser) -> libc::c_int {
+        match parser.sync_deadline() {
+            Some(deadline) => deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(libc::c_int::MAX as u128) as libc::c_int,
+            None => -1,
+        }
     }
 
     fn drain(mut socket: &UnixStream) {
@@ -483,12 +550,20 @@ pub(super) fn spawn_event_loop(
     events_tx: UnboundedSender<PtyEvent>,
     pty: AlacrittyPty,
     drain_on_exit: bool,
-    capture: bool,
+    capture: Option<SharedCapture>,
     fed_newlines_counter: Arc<AtomicUsize>,
+    fed_rows_counter: Arc<AtomicUsize>,
 ) -> Result<PtySender> {
     #[cfg(unix)]
-    if capture {
-        let pump = pump::spawn(term, events_tx, pty, fed_newlines_counter)?;
+    if let Some(capture) = capture {
+        let pump = pump::spawn(
+            term,
+            events_tx,
+            pty,
+            capture,
+            fed_newlines_counter,
+            fed_rows_counter,
+        )?;
         return Ok(PtySender {
             inner: PtySenderInner::Pump(pump),
         });
@@ -579,6 +654,14 @@ impl OutputParser {
     pub(super) fn advance(&mut self, term: &mut AlacrittyTerm, bytes: &[u8]) {
         self.0.advance(term, bytes);
     }
+
+    pub(super) fn sync_deadline(&self) -> Option<Instant> {
+        self.0.sync_timeout().sync_timeout()
+    }
+
+    pub(super) fn stop_sync(&mut self, term: &mut AlacrittyTerm) {
+        self.0.stop_sync(term);
+    }
 }
 
 const CAPTURE_HEAD_BYTES: usize = 256 * 1024;
@@ -591,49 +674,173 @@ const CAPTURE_LINE_CHARS: usize = 64 * 1024;
 ///
 /// The 2D grid pads and wraps text to the window width, so reading it back
 /// would make agent-facing text depend on the window size.
-pub(super) struct ByteCapture {
-    parser: Processor<StdSyncHandler>,
-    buffer: CaptureBuffer,
+///
+/// The capture is fed on the reader side and shared with the terminal, so a
+/// slow foreground cannot make the raw output pile up in the event channel.
+#[derive(Clone)]
+pub(super) struct SharedCapture {
+    inner: Arc<Mutex<SharedCaptureInner>>,
 }
 
-impl ByteCapture {
-    pub(super) fn new() -> Self {
-        Self {
-            parser: Processor::new(),
-            buffer: CaptureBuffer::default(),
+/// The pipe a chunk of raw bytes came from. Each stream advances its own
+/// processor, so an escape sequence split across a read cannot corrupt the
+/// other stream's text.
+#[derive(Clone, Copy)]
+pub(super) enum CaptureStream {
+    Stdout,
+    Stderr,
+}
+
+impl CaptureStream {
+    fn index(self) -> usize {
+        match self {
+            Self::Stdout => 0,
+            Self::Stderr => 1,
         }
     }
-
-    pub(super) fn advance(&mut self, bytes: &[u8]) {
-        self.parser.advance(&mut self.buffer, bytes);
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.buffer = CaptureBuffer::default();
-    }
-
-    pub(super) fn snapshot(&self) -> CapturedOutput {
-        self.buffer.snapshot()
-    }
 }
 
-#[derive(Clone, Default)]
-struct CaptureBuffer {
-    head: String,
-    tail: String,
-    middle_omitted: bool,
-    total_bytes: usize,
-    /// Characters of the line being written, so a carriage return can overwrite
-    /// them before the line is committed on line feed.
+struct SharedCaptureInner {
+    text: CaptureText,
+    streams: [CaptureState; 2],
+    /// Set when the stream used cursor addressing this plain-text capture
+    /// cannot represent (`CSI 4D`, cursor-up). The caller then prefers the
+    /// rendered grid while it still holds the output.
+    cursor_edits: bool,
+}
+
+struct CaptureState {
+    // Parsers reserve ~2 MiB each, so they are dropped once the process exits
+    // and only the captured text is retained.
+    parser: Option<Processor<StdSyncHandler>>,
     line: Vec<char>,
     column: usize,
 }
 
-impl CaptureBuffer {
+impl CaptureState {
+    fn new() -> Self {
+        Self {
+            parser: Some(Processor::new()),
+            line: Vec::new(),
+            column: 0,
+        }
+    }
+}
+
+impl SharedCapture {
+    pub(super) fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SharedCaptureInner {
+                text: CaptureText::default(),
+                streams: [CaptureState::new(), CaptureState::new()],
+                cursor_edits: false,
+            })),
+        }
+    }
+
+    pub(super) fn feed(&self, stream: CaptureStream, bytes: &[u8]) {
+        let mut inner = self.inner.lock();
+        let SharedCaptureInner {
+            text,
+            streams,
+            cursor_edits,
+        } = &mut *inner;
+        let CaptureState {
+            parser,
+            line,
+            column,
+        } = &mut streams[stream.index()];
+        let parser = parser.get_or_insert_with(Processor::new);
+        let mut sink = CaptureSink {
+            line,
+            column,
+            text,
+            cursor_edits,
+        };
+        parser.advance(&mut sink, bytes);
+    }
+
+    /// Flushes bytes held back by an open synchronized-update window so the
+    /// capture sees the same payload the grid receives on the deadline.
+    pub(super) fn stop_sync(&self) {
+        let mut inner = self.inner.lock();
+        let SharedCaptureInner {
+            text,
+            streams,
+            cursor_edits,
+        } = &mut *inner;
+        for state in streams.iter_mut() {
+            let Some(parser) = state.parser.as_mut() else {
+                continue;
+            };
+            let mut sink = CaptureSink {
+                line: &mut state.line,
+                column: &mut state.column,
+                text,
+                cursor_edits,
+            };
+            parser.stop_sync(&mut sink);
+        }
+    }
+
+    pub(super) fn reset(&self) {
+        let mut inner = self.inner.lock();
+        *inner = SharedCaptureInner {
+            text: CaptureText::default(),
+            streams: [CaptureState::new(), CaptureState::new()],
+            cursor_edits: false,
+        };
+    }
+
+    /// Frees the per-stream parsers once the process is gone. The captured text
+    /// survives; a later feed recreates a parser.
+    pub(super) fn drop_parsers(&self) {
+        let mut inner = self.inner.lock();
+        for state in &mut inner.streams {
+            state.parser = None;
+        }
+    }
+
+    pub(super) fn has_cursor_edits(&self) -> bool {
+        self.inner.lock().cursor_edits
+    }
+
+    #[cfg(test)]
+    fn parsers_resident(&self) -> bool {
+        self.inner
+            .lock()
+            .streams
+            .iter()
+            .any(|state| state.parser.is_some())
+    }
+
+    pub(super) fn snapshot(&self) -> CapturedOutput {
+        let inner = self.inner.lock();
+        let mut copy = inner.text.clone();
+        for state in &inner.streams {
+            let line: String = state.line.iter().collect();
+            copy.append(&line);
+        }
+        copy.into_output()
+    }
+}
+
+#[derive(Clone, Default)]
+struct CaptureText {
+    head: String,
+    tail: String,
+    middle_omitted: bool,
+    total_bytes: usize,
+}
+
+impl CaptureText {
     fn append(&mut self, text: &str) {
         self.total_bytes += text.len();
         let mut rest = text;
-        if self.head.len() < CAPTURE_HEAD_BYTES {
+        // Once bytes have moved into the tail, the head must stop growing: the
+        // head is the stream's prefix and the tail its suffix, and appending
+        // more to the head would duplicate bytes the tail already holds.
+        if self.tail.is_empty() && !self.middle_omitted && self.head.len() < CAPTURE_HEAD_BYTES {
             let mut take = (CAPTURE_HEAD_BYTES - self.head.len()).min(rest.len());
             while take > 0 && !rest.is_char_boundary(take) {
                 take -= 1;
@@ -660,54 +867,59 @@ impl CaptureBuffer {
         self.middle_omitted = true;
     }
 
-    fn snapshot(&self) -> CapturedOutput {
-        let mut copy = self.clone();
-        let line: String = copy.line.iter().collect();
-        copy.line.clear();
-        copy.append(&line);
+    fn into_output(self) -> CapturedOutput {
         CapturedOutput {
-            head: copy.head,
-            tail: copy.tail,
-            middle_omitted: copy.middle_omitted,
-            total_bytes: copy.total_bytes,
+            head: self.head,
+            tail: self.tail,
+            middle_omitted: self.middle_omitted,
+            total_bytes: self.total_bytes,
         }
     }
 }
 
-impl Handler for CaptureBuffer {
+/// Writes one stream's parsed characters into that stream's line buffer and the
+/// shared capture text.
+struct CaptureSink<'a> {
+    line: &'a mut Vec<char>,
+    column: &'a mut usize,
+    text: &'a mut CaptureText,
+    cursor_edits: &'a mut bool,
+}
+
+impl Handler for CaptureSink<'_> {
     fn input(&mut self, c: char) {
-        if self.line.len() <= self.column {
+        if self.line.len() <= *self.column {
             // The cursor sits past the written content (e.g. after `CSI 2 K`
             // cleared the line without moving the cursor), so pad with the
             // blanks the grid would show before writing at this column.
-            self.line.resize(self.column, ' ');
+            self.line.resize(*self.column, ' ');
             self.line.push(c);
         } else {
-            self.line[self.column] = c;
+            self.line[*self.column] = c;
         }
-        self.column += 1;
+        *self.column += 1;
         if self.line.len() >= CAPTURE_LINE_CHARS {
             let line: String = self.line.drain(..).collect();
-            self.column = 0;
-            self.append(&line);
+            *self.column = 0;
+            self.text.append(&line);
         }
     }
 
     fn linefeed(&mut self) {
         let line: String = self.line.drain(..).collect();
-        self.column = 0;
-        self.append(&line);
-        self.append("\n");
+        *self.column = 0;
+        self.text.append(&line);
+        self.text.append("\n");
     }
 
     fn carriage_return(&mut self) {
-        self.column = 0;
+        *self.column = 0;
     }
 
     fn backspace(&mut self) {
         // Backspace only moves the cursor left; the next printable character
         // overwrites the cell, matching the grid.
-        self.column = self.column.saturating_sub(1);
+        *self.column = self.column.saturating_sub(1);
     }
 
     fn put_tab(&mut self, count: u16) {
@@ -720,15 +932,15 @@ impl Handler for CaptureBuffer {
         match mode {
             LineClearMode::All => self.line.clear(),
             LineClearMode::Right => {
-                self.line.truncate(self.column.min(self.line.len()));
+                self.line.truncate((*self.column).min(self.line.len()));
             }
             LineClearMode::Left => {
                 // Erases through the cursor column, so pad the cursor region
                 // first when it sits past the written content.
-                if self.line.len() < self.column {
-                    self.line.resize(self.column, ' ');
+                if self.line.len() < *self.column {
+                    self.line.resize(*self.column, ' ');
                 }
-                let erased = (self.column + 1).min(self.line.len());
+                let erased = (*self.column + 1).min(self.line.len());
                 for cell in &mut self.line[..erased] {
                     *cell = ' ';
                 }
@@ -737,7 +949,43 @@ impl Handler for CaptureBuffer {
     }
 
     fn reset_state(&mut self) {
-        *self = Self::default();
+        self.line.clear();
+        *self.column = 0;
+        *self.text = CaptureText::default();
+    }
+
+    // Cursor addressing is what this flat capture cannot replay. Recording it
+    // lets the caller fall back to the rendered grid, which applies the edits.
+    fn goto(&mut self, _line: i32, _col: usize) {
+        *self.cursor_edits = true;
+    }
+
+    fn goto_line(&mut self, _line: i32) {
+        *self.cursor_edits = true;
+    }
+
+    fn goto_col(&mut self, _col: usize) {
+        *self.cursor_edits = true;
+    }
+
+    fn move_up(&mut self, _rows: usize) {
+        *self.cursor_edits = true;
+    }
+
+    fn move_down(&mut self, _rows: usize) {
+        *self.cursor_edits = true;
+    }
+
+    fn move_forward(&mut self, _cols: usize) {
+        *self.cursor_edits = true;
+    }
+
+    fn move_backward(&mut self, _cols: usize) {
+        *self.cursor_edits = true;
+    }
+
+    fn clear_screen(&mut self, _mode: ClearMode) {
+        *self.cursor_edits = true;
     }
 }
 
@@ -1461,6 +1709,38 @@ pub(super) fn content_text(term: &Term<ZedListener>) -> String {
     term.bounds_to_string(start, end)
 }
 
+/// Full grid text with soft-wrapped rows joined back into their logical line.
+///
+/// `content_text` terminates every physical row, which turns one long line into
+/// one line per screen row and makes `head_lines: 1` depend on the window width.
+pub(super) fn content_text_logical(term: &Term<ZedListener>) -> String {
+    let last_column = term.last_column();
+    let mut text = String::new();
+    for line in (term.topmost_line().0..=term.bottommost_line().0).map(Line::from) {
+        let start = AlacPoint::new(line, Column(0));
+        let end = AlacPoint::new(line, last_column);
+        text.push_str(&term.bounds_to_string(start, end));
+        let wrapped = term.grid()[line][last_column]
+            .flags
+            .contains(Flags::WRAPLINE);
+        if !wrapped {
+            text.push('\n');
+        }
+    }
+    while text.ends_with("\n\n") {
+        text.pop();
+    }
+    text.strip_suffix('\n').map(str::to_owned).unwrap_or(text)
+}
+
+/// Splits already-decoded text into the capture's head/tail windows, so that
+/// the grid can serve as the capture source while it still holds every line.
+pub(super) fn capture_from_text(text: String) -> CapturedOutput {
+    let mut capture = CaptureText::default();
+    capture.append(&text);
+    capture.into_output()
+}
+
 pub(super) fn total_lines(term: &Term<ZedListener>) -> usize {
     term.total_lines()
 }
@@ -1710,10 +1990,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn capture_keeps_pipes_from_corrupting_each_other() {
+        let capture = SharedCapture::new();
+        capture.feed(CaptureStream::Stdout, b"\x1b[");
+        capture.feed(CaptureStream::Stderr, b"ERROR\n");
+        capture.feed(CaptureStream::Stdout, b"31mOK\x1b[0m\n");
+        let text = capture.snapshot().full_text();
+        assert!(
+            text.contains("ERROR"),
+            "stderr text was swallowed: {text:?}"
+        );
+        assert!(text.contains("OK"), "stdout text was lost: {text:?}");
+        assert!(
+            !text.contains("RROR\n31m"),
+            "one shared parser merged the pipes: {text:?}"
+        );
+    }
+
     fn capture_of(chunks: &[&[u8]]) -> CapturedOutput {
-        let mut capture = ByteCapture::new();
+        let capture = SharedCapture::new();
         for chunk in chunks {
-            capture.advance(chunk);
+            capture.feed(CaptureStream::Stdout, chunk);
         }
         capture.snapshot()
     }
@@ -1727,8 +2025,6 @@ mod tests {
 
     #[test]
     fn capture_preserves_cjk_split_across_chunks() {
-        // The old grid path picked up a stray preceding cell when a wide
-        // character landed on a wrap boundary; replaying bytes cannot.
         let captured = capture_of(&[b"a", "\u{754c}".as_bytes(), b"rest"]);
         assert_eq!(captured.full_text(), "a\u{754c}rest");
     }
@@ -1738,6 +2034,12 @@ mod tests {
         let captured = capture_of(&[b"A", b"\x1bc", b"AFTER"]);
         assert_eq!(captured.full_text(), "AFTER");
         assert!(!captured.middle_omitted);
+    }
+
+    #[test]
+    fn capture_reset_drops_text_already_flushed_to_the_capture() {
+        let captured = capture_of(&[b"OLD\n", b"\x1bc", b"NEW\n"]);
+        assert_eq!(captured.full_text(), "NEW\n");
     }
 
     #[test]
@@ -1771,6 +2073,69 @@ mod tests {
     }
 
     #[test]
+    fn capture_head_stays_closed_when_the_tail_starts_mid_character() {
+        // Keep the head closed once the tail opens, or `full_text` interleaves
+        // head bytes after the tail's first byte.
+        let filler = "x".repeat(CAPTURE_HEAD_BYTES - 1);
+        let captured = capture_of(&[filler.as_bytes(), "界".as_bytes(), b"after\n"]);
+
+        assert_eq!(captured.head, filler);
+        assert!(
+            captured.tail.starts_with('界'),
+            "the character that did not fit opens the tail: {:?}",
+            &captured.tail[..captured.tail.len().min(16)]
+        );
+        assert_eq!(captured.full_text(), format!("{filler}界after\n"));
+    }
+
+    #[test]
+    fn capture_head_stops_growing_once_tail_starts() {
+        let stream = format!(
+            "{}a\n{}",
+            "x".repeat(CAPTURE_HEAD_BYTES - 1),
+            "y".repeat(CAPTURE_HEAD_BYTES),
+        );
+        let captured = capture_of(&[stream.as_bytes()]);
+
+        assert_eq!(captured.head.len(), CAPTURE_HEAD_BYTES);
+        assert!(captured.head.ends_with('a'), "head must stop at the seam");
+        assert!(
+            !captured.head.ends_with("a\n"),
+            "the newline belongs to the tail once the head is full"
+        );
+        assert!(stream.starts_with(&captured.head));
+        assert!(stream.ends_with(&captured.tail));
+        assert!(!captured.middle_omitted, "600 KiB fits in head plus tail");
+        assert_eq!(
+            captured.head.len() + captured.tail.len(),
+            stream.len(),
+            "head and tail must partition the stream without overlap"
+        );
+        assert_eq!(captured.full_text(), stream);
+    }
+
+    #[test]
+    fn capture_drops_parsers_without_losing_text() {
+        let capture = SharedCapture::new();
+        capture.feed(CaptureStream::Stdout, b"before");
+        assert!(capture.parsers_resident());
+
+        capture.drop_parsers();
+        assert!(
+            !capture.parsers_resident(),
+            "dropping parsers must free the per-stream reservations"
+        );
+        assert_eq!(capture.snapshot().full_text(), "before");
+
+        capture.feed(CaptureStream::Stdout, b" after");
+        assert!(
+            capture.parsers_resident(),
+            "a later feed must recreate the parser"
+        );
+        assert_eq!(capture.snapshot().full_text(), "before after");
+    }
+
+    #[test]
     fn capture_keeps_enough_tail_for_large_tail_lines_selection() {
         let mut stream = String::new();
         for index in 1..=200_000 {
@@ -1797,24 +2162,20 @@ mod tests {
 
     #[test]
     fn capture_overwrites_after_backspace() {
-        // Backspacing into `abc` and printing `B` must overwrite the cell,
-        // not delete it.
         let captured = capture_of(&[&b"abc\x08\x08B\n"[..]]);
         assert_eq!(captured.full_text(), "aBc\n");
     }
 
     #[test]
     fn capture_clear_line_erases_from_the_cursor() {
-        // EL0 erases from the cursor to the end of the line.
         let captured = capture_of(&[&b"hello\x08\x08\x1b[K\n"[..]]);
         assert_eq!(captured.full_text(), "hel\n");
 
-        // EL1 erases from the start of the line through the cursor.
+        // EL1 clears up to the cursor, leaving the columns after it intact.
         let captured = capture_of(&[&b"hello\x08\x08\x1b[1KZ\n"[..]]);
         assert_eq!(captured.full_text(), "   Zo\n");
 
-        // EL2 erases the whole line while the cursor stays put, so later
-        // characters must land at their original columns.
+        // EL2 clears the line but leaves the cursor, so `world` keeps its columns.
         let captured = capture_of(&[&b"hello\x1b[2Kworld\n"[..]]);
         assert_eq!(captured.full_text(), "     world\n");
     }

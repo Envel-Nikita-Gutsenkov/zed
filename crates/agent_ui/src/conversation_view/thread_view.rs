@@ -16342,8 +16342,8 @@ fn truncated_tooltip_text(
             format_file_size(content_len as u64, true)
         ),
         _ => format!(
-            "Output is {} long, and to avoid unexpected token usage, \
-             only {} was sent back to the agent.",
+            "Output is {} long, and {} was retained for the agent; the rest was \
+             dropped to keep token usage bounded.",
             format_file_size(original_content_len as u64, true),
             format_file_size(content_len as u64, true)
         ),

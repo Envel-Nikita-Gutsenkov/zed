@@ -551,26 +551,44 @@ fn has_truncation(reason: TruncationReason, content: &str, original_len: usize) 
 fn capture_snapshot(captured: CapturedOutput, output_byte_limit: Option<usize>) -> OutputSnapshot {
     let full = captured.full_text();
     let original_len = captured.total_bytes.max(full.len());
-    let (content, reason) = match output_byte_limit {
-        Some(limit) if full.len() > limit => {
-            (cut_to_byte_limit(full, limit), TruncationReason::ByteLimit)
+    let over_limit = output_byte_limit.is_some_and(|limit| full.len() > limit);
+    let (content, reason) = if captured.middle_omitted {
+        // `full` is head+tail with a hole in the middle, so cutting it would
+        // present the tail as the continuation of the head. When the byte limit
+        // also applies, hand back the contiguous head and report the gap.
+        if over_limit {
+            (captured.head.clone(), TruncationReason::OmittedMiddle)
+        } else {
+            (full.clone(), TruncationReason::OmittedMiddle)
         }
-        _ if captured.middle_omitted => (full, TruncationReason::OmittedMiddle),
-        _ => (full, TruncationReason::None),
+    } else {
+        match output_byte_limit {
+            Some(limit) if over_limit => (
+                cut_to_byte_limit(full.clone(), limit),
+                TruncationReason::ByteLimit,
+            ),
+            _ => (full.clone(), TruncationReason::None),
+        }
     };
     let line_count = content.lines().count();
     // `head_lines` and `tail_lines` must slice the true start and end of the
-    // stream even when `output_byte_limit` cut a prefix off `content`.
+    // stream. Without an omitted middle the capture is contiguous, so the head
+    // selector can see the whole text rather than the first capture window.
+    let head_source = if captured.middle_omitted {
+        captured.head
+    } else {
+        full.clone()
+    };
     let tail_source = if captured.middle_omitted {
         captured.tail
     } else {
-        format!("{}{}", captured.head, captured.tail)
+        full
     };
     OutputSnapshot {
         content,
         original_len,
         reason,
-        head: Some(captured.head),
+        head: Some(head_source),
         tail: Some(tail_source),
         line_count,
     }
@@ -1219,9 +1237,32 @@ mod output_snapshot_tests {
 
         let snapshot = capture_snapshot(captured, Some(8));
 
-        assert_eq!(snapshot.reason, TruncationReason::ByteLimit);
-        assert_eq!(snapshot.content, "1\n2\n3");
+        // Cutting the concatenated head+tail would put the tail right after the
+        // head, claiming the gap never existed. Report the gap and keep the head
+        // contiguous instead.
+        assert_eq!(snapshot.reason, TruncationReason::OmittedMiddle);
+        assert_eq!(snapshot.content, "1\n2\n3\n");
         assert_eq!(snapshot.tail.as_deref(), Some("39998\n39999\n40000\n"));
+    }
+
+    #[test]
+    fn head_is_full_when_the_capture_has_no_gap() {
+        // The head is the whole retained stream when nothing was dropped in the
+        // middle; reporting only the head window's bytes would undercount an
+        // oversized first line. The capture splits an oversized line across its
+        // head and tail windows without a gap, so the head must span both.
+        let line = "x".repeat(300_000);
+        let (head_window, tail_window) = line.split_at(256 * 1024);
+        let captured = CapturedOutput {
+            head: head_window.to_string(),
+            tail: tail_window.to_string(),
+            middle_omitted: false,
+            total_bytes: line.len(),
+        };
+
+        let snapshot = capture_snapshot(captured, None);
+
+        assert_eq!(snapshot.head.as_deref(), Some(line.as_str()));
     }
 
     #[test]
