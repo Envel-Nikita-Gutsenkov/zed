@@ -936,6 +936,22 @@ fn budgeted_history_lines(configured: usize, columns: usize) -> usize {
     configured.min(max_history_lines_for_budget(columns))
 }
 
+/// Scrollback the task grid is created with: capped by the cell budget only
+/// where the byte capture stands in for it (`budgeted`), otherwise the
+/// configured history is kept so the grid remains the truthful source.
+fn task_grid_history_lines(
+    is_task: bool,
+    budgeted: bool,
+    configured: usize,
+    columns: usize,
+) -> usize {
+    if is_task && budgeted {
+        budgeted_history_lines(configured, columns)
+    } else {
+        configured
+    }
+}
+
 /// Whether a task terminal's raw PTY output reaches the agent-facing byte
 /// capture, making the grid redundant and safe to cap by the cell budget.
 /// The Windows PTY backend has no raw-output hook, so its grid stays the only
@@ -1332,14 +1348,12 @@ impl TerminalBuilder {
             };
             // Task terminals are created before any view sizes them, so bound the
             // grid for their default width up front; `set_size` re-derives it.
-            let scrolling_history = if task.is_some() && task_grid_is_budgeted() {
-                budgeted_history_lines(
-                    configured_scrollback_lines,
-                    TerminalBounds::default().num_columns(),
-                )
-            } else {
-                configured_scrollback_lines
-            };
+            let scrolling_history = task_grid_history_lines(
+                task.is_some(),
+                task_grid_is_budgeted(),
+                configured_scrollback_lines,
+                TerminalBounds::default().num_columns(),
+            );
             let config = pty_term_config(scrolling_history, cursor_shape);
 
             //Spawn a task so the Alacritty EventLoop (or the subprocess reader) can communicate with us
@@ -6193,6 +6207,27 @@ mod tests {
             );
             assert_eq!(export.lines().count(), text.lines().count());
         });
+    }
+
+    #[test]
+    fn task_grid_keeps_full_history_without_capture() {
+        // The Windows PTY backend has no raw-output hook, so the capture stays
+        // empty and the grid is the only source. The decision is a plain bool, so
+        // the Windows branch is exercised here on any platform.
+        assert_eq!(
+            task_grid_history_lines(true, false, MAX_SCROLL_HISTORY_LINES, 80),
+            MAX_SCROLL_HISTORY_LINES,
+            "without a capture the task grid must keep its full history"
+        );
+        // Where the reader does capture, the grid is bounded by the cell budget.
+        let budgeted = task_grid_history_lines(true, true, MAX_SCROLL_HISTORY_LINES, 80);
+        assert_eq!(
+            budgeted,
+            budgeted_history_lines(MAX_SCROLL_HISTORY_LINES, 80)
+        );
+        assert!(budgeted < MAX_SCROLL_HISTORY_LINES);
+        // Non-task terminals never take the budget here.
+        assert_eq!(task_grid_history_lines(false, true, 4_000, 80), 4_000);
     }
 
     #[gpui::test]
