@@ -2259,10 +2259,12 @@ impl Terminal {
     /// model's byte budget; falls back to the grid when the capture has a gap
     /// while the grid still holds every row.
     pub fn export_content(&self) -> String {
+        // The grid is authoritative while it still holds every row; using the
+        // capture then would only diverge from what the user sees (for example
+        // the capture drops trailing blank rows). Fall back to the capture only
+        // once the budgeted scrollback has actually evicted rows.
         match self.captured_output() {
-            Some(captured) if !(captured.middle_omitted && !self.scrollback_saturated()) => {
-                captured.full_text()
-            }
+            Some(captured) if self.scrollback_saturated() => captured.full_text(),
             _ => self.get_content(),
         }
     }
