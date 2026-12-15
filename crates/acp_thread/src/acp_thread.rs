@@ -8672,7 +8672,13 @@ impl AcpThread {
             .remove(&terminal_id)
             .ok_or_else(|| terminal_not_found(&terminal_id))?
             .update(cx, |terminal, cx| {
-                terminal.kill(cx);
+                if terminal.is_process_backed() {
+                    terminal.kill(cx);
+                } else {
+                    terminal
+                        .inner()
+                        .update(cx, |renderer, cx| renderer.finish_display_output(cx));
+                }
             });
 
         Ok(())

@@ -551,6 +551,18 @@ fn has_truncation(reason: TruncationReason, content: &str, original_len: usize) 
 fn capture_snapshot(captured: CapturedOutput, output_byte_limit: Option<usize>) -> OutputSnapshot {
     let full = captured.full_text();
     let original_len = captured.total_bytes.max(full.len());
+    // A contiguous snapshot is already the source for both line selectors.
+    // Avoid retaining two extra copies for the lifetime of the conversation.
+    if !captured.middle_omitted && output_byte_limit.is_none_or(|limit| full.len() <= limit) {
+        return OutputSnapshot {
+            line_count: full.lines().count(),
+            content: full,
+            original_len,
+            reason: TruncationReason::None,
+            head: None,
+            tail: None,
+        };
+    }
     let (content, reason) = match output_byte_limit {
         Some(limit) if captured.middle_omitted && full.len() > limit => {
             // Never make the tail look like a continuation of a clipped prefix.
@@ -1289,11 +1301,7 @@ mod output_snapshot_tests {
     }
 
     #[test]
-    fn head_is_full_when_the_capture_has_no_gap() {
-        // The head is the whole retained stream when nothing was dropped in the
-        // middle; reporting only the head window's bytes would undercount an
-        // oversized first line. The capture splits an oversized line across its
-        // head and tail windows without a gap, so the head must span both.
+    fn contiguous_capture_retains_one_copy_across_windows() {
         let line = "x".repeat(300 * 1024);
         let (head_window, tail_window) = line.split_at(256 * 1024);
         let captured = CapturedOutput {
@@ -1305,7 +1313,9 @@ mod output_snapshot_tests {
 
         let snapshot = capture_snapshot(captured, None);
 
-        assert_eq!(snapshot.head.as_deref(), Some(line.as_str()));
+        assert_eq!(snapshot.content, line);
+        assert!(snapshot.head.is_none());
+        assert!(snapshot.tail.is_none());
     }
 
     #[test]

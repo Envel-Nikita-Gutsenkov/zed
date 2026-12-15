@@ -972,8 +972,8 @@ fn process_content(
     let trimmed = output.output.trim();
     let selected = select_terminal_output_lines_with_sources(
         trimmed,
-        output.head.as_deref().unwrap_or(trimmed),
-        output.tail.as_deref().unwrap_or(trimmed),
+        output.head.as_deref().unwrap_or(&output.output),
+        output.tail.as_deref().unwrap_or(&output.output),
         selection,
     );
     let is_empty = selected.is_empty();
@@ -1984,6 +1984,23 @@ mod tests {
         assert!(result.contains("three"));
         assert!(!result.contains("one"));
         assert!(!result.contains("two"));
+    }
+
+    #[test]
+    fn test_contiguous_selection_keeps_indentation_and_blank_lines() {
+        let output = ProcessOutput::new("  first\nlast\n\n", false);
+        let result = process_content(
+            output,
+            "printf",
+            false,
+            false,
+            TerminalOutputSelection {
+                head_lines: Some(1),
+                tail_lines: Some(2),
+            },
+            None,
+        );
+        assert!(result.contains("```\n  first\n\nlast\n\n```"), "{result}");
     }
 
     #[test]

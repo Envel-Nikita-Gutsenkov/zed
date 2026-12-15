@@ -774,10 +774,14 @@ struct CaptureSink {
     column: usize,
     text: CaptureText,
     cursor_edits: bool,
+    line_spilled: bool,
+    pending_rewrite: bool,
 }
 
 impl Handler for CaptureSink {
     fn input(&mut self, c: char) {
+        self.cursor_edits |= self.pending_rewrite;
+        self.pending_rewrite = false;
         if self.line.len() <= self.column {
             // The cursor sits past the written content (e.g. after `CSI 2 K`
             // cleared the line without moving the cursor), so pad with the
@@ -789,6 +793,7 @@ impl Handler for CaptureSink {
         }
         self.column += 1;
         if self.line.len() >= CAPTURE_LINE_CHARS {
+            self.line_spilled = true;
             let line: String = self.line.drain(..).collect();
             self.column = 0;
             self.text.append(&line);
@@ -796,6 +801,8 @@ impl Handler for CaptureSink {
     }
 
     fn linefeed(&mut self) {
+        self.line_spilled = false;
+        self.pending_rewrite = false;
         let line: String = self.line.drain(..).collect();
         self.column = 0;
         self.text.append(&line);
@@ -803,12 +810,15 @@ impl Handler for CaptureSink {
     }
 
     fn carriage_return(&mut self) {
+        // A CRLF is harmless, but rewriting a flushed prefix needs the grid.
+        self.pending_rewrite = self.line_spilled;
         self.column = 0;
     }
 
     fn backspace(&mut self) {
         // Backspace only moves the cursor left; the next printable character
         // overwrites the cell, matching the grid.
+        self.pending_rewrite |= self.line_spilled && self.column == 0;
         self.column = self.column.saturating_sub(1);
     }
 
@@ -819,6 +829,7 @@ impl Handler for CaptureSink {
     }
 
     fn clear_line(&mut self, mode: LineClearMode) {
+        self.cursor_edits |= self.line_spilled;
         match mode {
             LineClearMode::All => self.line.clear(),
             LineClearMode::Right => {
@@ -1878,6 +1889,19 @@ mod tests {
         capture.feed(CaptureStream::Stderr, b"ERROR\n");
         capture.feed(CaptureStream::Stdout, b"31mOK\x1b[0m\n");
         assert_eq!(capture.snapshot().full_text(), "ERROR\nOK\n");
+    }
+
+    #[test]
+    fn spilled_line_only_requires_grid_on_rewrite() {
+        let capture = SharedCapture::new();
+        let line = vec![b'x'; CAPTURE_LINE_CHARS];
+        capture.feed(CaptureStream::Stdout, &line);
+        capture.feed(CaptureStream::Stdout, b"\r");
+        capture.feed(CaptureStream::Stdout, b"\n");
+        assert!(!capture.has_cursor_edits());
+        capture.feed(CaptureStream::Stdout, &line);
+        capture.feed(CaptureStream::Stdout, b"\rY");
+        assert!(capture.has_cursor_edits());
     }
 
     #[test]

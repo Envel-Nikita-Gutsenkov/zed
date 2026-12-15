@@ -2178,10 +2178,7 @@ impl Terminal {
             // Flat capture would resurrect diagnostics erased by a redraw.
             return None;
         }
-        if cursor_edits
-            || (matches!(self.terminal_type, TerminalType::DisplayOnly)
-                && !self.scrollback_saturated())
-        {
+        if cursor_edits {
             // The grid applied cursor edits (`FAIL\033[4DPASS`) that the flat
             // byte capture cannot replay, and nothing was evicted, so its
             // logical lines are truthful.
@@ -2452,6 +2449,19 @@ impl Terminal {
 
     pub fn clear(&mut self) {
         self.events.push_back(InternalEvent::Clear)
+    }
+
+    /// Only call once the provider has released the stream. Exit alone may
+    /// precede later chunks of a partial escape sequence.
+    pub fn finish_display_output(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.terminal_type, TerminalType::DisplayOnly) || self.subprocess.is_some() {
+            return;
+        }
+        self.flush_pending_sync(cx);
+        self.output_processor = None;
+        if let Some(capture) = &self.capture {
+            capture.finish();
+        }
     }
 
     pub fn shrink_to_used(&mut self) {
@@ -5787,6 +5797,37 @@ mod tests {
             assert!(!terminal.scrollback_saturated());
             terminal.write_output(line.as_bytes(), cx);
             assert!(terminal.scrollback_saturated());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_display_release_flushes_sync_and_drops_parsers(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"\x1b[?2026hfinal", cx);
+            terminal.finish_display_output(cx);
+            assert!(terminal.output_processor.is_none());
+            assert!(
+                !terminal
+                    .capture
+                    .as_ref()
+                    .expect("capture")
+                    .parsers_resident()
+            );
+            assert_eq!(
+                terminal.captured_output().expect("capture").full_text(),
+                "final"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_display_capture_preserves_trailing_blank_lines(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"first\n\n", cx);
+            let captured = terminal.captured_output().expect("display capture");
+            assert_eq!(captured.full_text(), "first\n\n");
         });
     }
 
