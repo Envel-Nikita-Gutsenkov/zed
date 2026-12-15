@@ -1,0 +1,37 @@
+name: porter-ci
+on:
+  push:
+    branches:
+      - 'porter-ci/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  terminal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [terminal, acp_thread, agent, agent_ui, repl, terminal_view]
+    env:
+      CC: clang
+      CXX: clang++
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      PACKAGE: ${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        run: ./script/linux
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: porter-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Format
+        run: cargo fmt --check
+      - name: Test crate
+        run: cargo test --no-fail-fast -p "$PACKAGE"
